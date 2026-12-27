@@ -437,8 +437,16 @@ def prepare_rank(
             hidden_size=int(weights.config.text["routed_expert_hidden_size"]),
             ipc=ipc,
         )
+        from hyperflare_recipes.components.bf12_csr import is_bf12_csr_weight
+
+        # FP32 logits travel as two BF16 lanes through the column gather.
+        logits_columns = (
+            VOCABULARY * 2
+            if (isinstance(weights.head, torch.Tensor) or is_bf12_csr_weight(weights.head))
+            else VOCABULARY
+        )
         vocabulary_runtime = create_all_gather_runtime(
-            group, device, max_rows=config.decode_tokens, columns=VOCABULARY, ipc=ipc
+            group, device, max_rows=config.decode_tokens, columns=logits_columns, ipc=ipc
         )
     try:
         return _prepare_rank_after_tables(
