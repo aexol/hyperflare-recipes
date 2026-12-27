@@ -1,0 +1,76 @@
+--- a/heliopause/src/export/io.rs
++++ b/heliopause/src/export/io.rs
+@@ -808,6 +808,7 @@
+ struct DirectRing {
+     ring: Option<io_uring::IoUring>,
+     entries: u32,
++    denied: bool,
+ }
+ 
+ #[cfg(target_os = "linux")]
+@@ -816,6 +817,7 @@
+         Self {
+             ring: None,
+             entries: 0,
++            denied: false,
+         }
+     }
+ 
+@@ -827,11 +829,23 @@
+     ) -> Result<()> {
+         if jobs.len() == 1 {
+             return transfer_single_direct(file, jobs[0], write);
++        }
++        if self.denied {
++            return transfer_batch_synchronous(file, jobs, write);
+         }
+         let needed = (jobs.len().next_power_of_two() as u32).max(32);
+         if self.ring.is_none() || self.entries < needed {
+-            self.ring = Some(io_uring::IoUring::new(needed)?);
+-            self.entries = needed;
++            match io_uring::IoUring::new(needed) {
++                Ok(ring) => {
++                    self.ring = Some(ring);
++                    self.entries = needed;
++                }
++                Err(error) if io_uring_denied(&error) => {
++                    self.denied = true;
++                    return transfer_batch_synchronous(file, jobs, write);
++                }
++                Err(error) => return Err(error.into()),
++            }
+         }
+         let ring = self.ring.as_mut().unwrap();
+         let result = transfer_batch_on_ring(ring, file, jobs, write);
+@@ -919,7 +933,31 @@
+     #[cfg(not(target_os = "linux"))]
+     {
+         transfer_batch(file, &[job], write)
++    }
++}
++
++#[cfg(target_os = "linux")]
++fn io_uring_denied(error: &std::io::Error) -> bool {
++    matches!(
++        error.raw_os_error(),
++        Some(code)
++            if code == libc::EPERM
++                || code == libc::EACCES
++                || code == libc::ENOSYS
++                || code == libc::EOPNOTSUPP
++    )
++}
++
++#[cfg(target_os = "linux")]
++fn transfer_batch_synchronous(
++    file: &File,
++    jobs: &[(*mut u8, usize, u64, usize)],
++    write: bool,
++) -> Result<()> {
++    for &job in jobs {
++        transfer_single_direct(file, job, write)?;
+     }
++    Ok(())
+ }
+ 
+ #[cfg(target_os = "linux")]

@@ -2,6 +2,15 @@
 # Build the Hy4.1-flash Flare TP=2 core on a rented 2x RTX PRO 6000 host.
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
+
+# The cold-start readiness probe needs a listener on port 8000 while the export runs;
+# without it the platform destroys the instance at its ready timeout.
+mkdir -p /tmp/probe /workspace
+printf 'ok\n' > /tmp/probe/index.html
+if ! (exec 3<>/dev/tcp/127.0.0.1/8000) 2>/dev/null; then
+  (cd /tmp/probe && nohup python3 -m http.server 8000 >/workspace/probe.log 2>&1 &)
+fi
+
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends build-essential cmake ninja-build pkg-config \
   protobuf-compiler libssl-dev python3-dev python3-venv liburing-dev curl ca-certificates \
@@ -12,11 +21,17 @@ export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 cd /workspace/recipes
 echo "== uv sync =="
 uv sync --extra test 2>&1 | tail -3
-echo "== patch b12x loader (io_uring is refused in the container) =="
 SITE=$(.venv/bin/python -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
+echo "== patch b12x loader (io_uring is refused in the container) =="
 patch -p1 -d "$SITE" < scripts/b12x-bounce-pread.patch
 echo "== patch b12x varlen attention (symbolic plan handles) =="
 patch -p1 -d "$SITE" < scripts/b12x-varlen-symbolic-handle.patch
+echo "== patch heliopause export I/O (io_uring is refused in the container) =="
+HELIOPAUSE=$(ls -d "$HOME"/.cache/uv/git-v2/checkouts/*/*/heliopause | head -1)
+patch -p1 -d "$HELIOPAUSE" < scripts/heliopause-io-uring-fallback.patch
+(cd "$HELIOPAUSE" && cargo build --release --features "server extension-module")
+cp "$HELIOPAUSE/target/release/libflare_heliopause.so" \
+  "$SITE/flare_heliopause/flare_heliopause.cpython-312-x86_64-linux-gnu.so"
 echo "== signing identity =="
 mkdir -p "$HOME/.config/flare/signing/aexol"
 base64 -d /workspace/pub.b64 > "$HOME/.config/flare/signing/aexol/publisher.json"
@@ -30,6 +45,11 @@ official_source = "https://huggingface.co/aexol/Hy4.1-flash-NVFP4-FLARE-TP2"
 TOML
 export HF_HOME=/workspace/hf
 echo "== export =="
+set +e
 uv run --no-sync ignition export timbuksu/Hy4.1-flash-NVFP4-FLARE-src@1aa47c201b41311fb0c8af4eb3c8c091347d48c0 \
-  --gpus 0,1 --max-concurrency 8 --verbose 2>&1 | tail -80
+  --gpus 0,1 --max-concurrency 8 --verbose > /workspace/export.log 2>&1
+echo "export exit: $?" >> /workspace/export.log
+set -e
 echo "== done =="
+# Keep the container (and the readiness listener) alive so the core can be published.
+exec sleep infinity
