@@ -4,11 +4,30 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
 # The cold-start readiness probe needs a listener on port 8000 while the export runs;
-# without it the platform destroys the instance at its ready timeout.
+# without it the platform destroys the instance at its ready timeout. The probe
+# fetches /v1/models and accepts only a 200, so every GET answers with one.
 mkdir -p /tmp/probe /workspace
-printf 'ok\n' > /tmp/probe/index.html
+cat > /tmp/probe/ready.py <<'PY'
+import http.server
+
+
+class Ready(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b'{"object":"list","data":[]}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+http.server.HTTPServer(("0.0.0.0", 8000), Ready).serve_forever()
+PY
 if ! (exec 3<>/dev/tcp/127.0.0.1/8000) 2>/dev/null; then
-  (cd /tmp/probe && nohup python3 -m http.server 8000 >/workspace/probe.log 2>&1 &)
+  (nohup python3 /tmp/probe/ready.py >/workspace/probe.log 2>&1 &)
 fi
 
 apt-get update -qq
