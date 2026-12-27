@@ -445,14 +445,8 @@ def prepare_rank(
             if (isinstance(weights.head, torch.Tensor) or is_bf12_csr_weight(weights.head))
             else VOCABULARY
         )
-        draft_head = None if weights.draft is None else (
-            weights.head if weights.draft.draft_head is None else weights.draft.draft_head
-        )
-        draft_logits_columns = (
-            VOCABULARY * 2
-            if (isinstance(draft_head, torch.Tensor) or is_bf12_csr_weight(draft_head))
-            else VOCABULARY
-        )
+        # The DFly draft projects into BF16 logit buffers, so it never needs the FP32 lane width.
+        draft_logits_columns = VOCABULARY
         vocabulary_runtime = create_all_gather_runtime(
             group, device, max_rows=config.decode_tokens, columns=logits_columns, ipc=ipc
         )
