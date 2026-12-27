@@ -246,8 +246,12 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("--lm-head-quantization bf12 conflicts with --online-mxfp8-scope " + self.online_mxfp8_scope)
         if self.draft_body_quantization == "bf12" and self.online_mxfp8 and self.online_mxfp8_scope != "target-dense":
             raise ValueError("--draft-body-quantization bf12 conflicts with --online-mxfp8")
-        if len(self.devices) != 1 or any(type(d) is not int or d < 0 for d in self.devices):
-            raise ValueError("Hy4-flash preparation requires a single CUDA device (TP=1)")
+        if (
+            len(self.devices) not in (1, 2)
+            or any(type(d) is not int or d < 0 for d in self.devices)
+            or len(set(self.devices)) != len(self.devices)
+        ):
+            raise ValueError("Hy4-flash preparation requires one or two distinct CUDA devices (TP=1 or TP=2)")
         if self.expert_scale_compression not in (None, "csf"):
             raise ValueError("Hy4-flash expert scale compression must be None or 'csf'")
         if not PAGE_TOKENS <= self.context <= 1048576 or self.context % PAGE_TOKENS:
@@ -308,11 +312,14 @@ def prepare_rank(
     """Load, tune, and capture Hy4-flash text, DFly2, and vision graphs on one GPU."""
     from .recipe import RECIPE
 
-    if rank != 0 or group is not None:
-        raise ValueError("Hy4-flash recipe requires TP=1 on rank 0")
+    world_size = len(config.devices)
+    if not 0 <= rank < world_size:
+        raise ValueError(f"Hy4-flash rank {rank} is outside the configured {world_size} devices")
+    if (world_size > 1) != (group is not None):
+        raise ValueError("Hy4-flash tensor parallel preparation requires an established control group")
     snapshot = Path(snapshot).resolve()
-    shard = TensorParallelShard(0, 1)
-    device = torch.device("cuda", config.devices[0])
+    shard = TensorParallelShard(rank, world_size)
+    device = torch.device("cuda", config.devices[rank])
     torch.cuda.set_device(device)
 
     with phase(progress, "Inspect checkpoint"):
@@ -413,6 +420,26 @@ def prepare_rank(
         if preloaded_engram is not None and preloaded_engram[2] is not None:
             preloaded_engram[2].close()
         raise
+    coordinator = collective = vocabulary_runtime = None
+    if world_size > 1:
+        from ignition.preparation.collectives import CollectivePreparation
+        from hyperflare_recipes.components.collectives import (
+            create_all_gather_runtime,
+            create_all_reduce_runtime,
+        )
+
+        coordinator = CollectivePreparation(group)
+        ipc = None if core_storage is None else core_storage.peer_storage
+        collective = create_all_reduce_runtime(
+            group,
+            device,
+            max_tokens=max_tokens,
+            hidden_size=int(weights.config.text["routed_expert_hidden_size"]),
+            ipc=ipc,
+        )
+        vocabulary_runtime = create_all_gather_runtime(
+            group, device, max_rows=config.decode_tokens, columns=VOCABULARY, ipc=ipc
+        )
     try:
         return _prepare_rank_after_tables(
             snapshot=snapshot,
@@ -423,6 +450,10 @@ def prepare_rank(
             config=config,
             shard=shard,
             device=device,
+            group=group,
+            coordinator=coordinator,
+            collective=collective,
+            vocabulary_runtime=vocabulary_runtime,
             weights=weights,
             tables=tables,
             sequence=sequence,
@@ -446,6 +477,10 @@ def _prepare_rank_after_tables(
     config: PreparationConfig,
     shard: TensorParallelShard,
     device: torch.device,
+    group,
+    coordinator,
+    collective,
+    vocabulary_runtime,
     weights: ModelWeights,
     tables: Tables,
     sequence: torch.Tensor,
@@ -472,6 +507,10 @@ def _prepare_rank_after_tables(
             else (config.prefill_chunk_size + PAGE_TOKENS - 1) // PAGE_TOKENS + 2 * slots
         )
         total_memory = torch.cuda.mem_get_info(device)[1]
+        if group is not None:
+            from ignition.preparation.rank_group import minimum_across_ranks
+
+            total_memory = minimum_across_ranks(total_memory, group)
         max_cache_pages = max(prep_pages, total_memory // bytes_per_page)
         pool = ContinuationPool.allocate(
             weights.config,
@@ -510,7 +549,7 @@ def _prepare_rank_after_tables(
         identity_payload = {
             "config": json.loads((metadata_path / "config.json").read_text()),
             "headers": [s.header_sha256 for s in manifest.shards],
-            "world_size": 1,
+            "world_size": shard.world_size,
             "contract": "hy4_flash.graph-inputs.v1",
             "vision": weights.vision is not None,
             "draft_head_quantization": config.draft_head_quantization,
@@ -546,9 +585,9 @@ def _prepare_rank_after_tables(
             lock_gpu_clocks=config.lock_gpu_clocks,
             device=device,
             checkpoint=identity,
-            workload_schema="hy4-flash-tp1-v1",
+            workload_schema=f"hy4-flash-tp{shard.world_size}-v1",
             numerical_policy="default",
-            coordinator=None,
+            coordinator=coordinator,
             headroom_bytes=config.headroom_bytes,
             benchmark_storage=core_storage,
         )
@@ -637,9 +676,9 @@ def _prepare_rank_after_tables(
                 session=session,
                 workspace=arena,
                 examples=examples,
-                runtime=None,
-                vocabulary_runtime=None,
-                coordinator=None,
+                runtime=collective,
+                vocabulary_runtime=vocabulary_runtime,
+                coordinator=coordinator,
                 page_tokens=PAGE_TOKENS,
                 max_cache_pages=max_cache_pages,
                 rng=SpeculativeRngState.allocate(device, capacity=slots),
@@ -652,10 +691,10 @@ def _prepare_rank_after_tables(
         device,
         buffers,
         frame=frame,
-        group=None,
+        group=group,
         ipc=None if core_storage is None else core_storage.peer_storage,
-        runtime=None,
-        coordinator=None,
+        runtime=collective,
+        coordinator=coordinator,
     )
     del manifest
 
@@ -714,6 +753,9 @@ def _prepare_rank_after_tables(
                             max_cache_pages=max_cache_pages,
                             examples=examples,
                             sample=sample,
+                            runtime=collective,
+                            vocabulary_runtime=vocabulary_runtime,
+                            coordinator=coordinator,
                         )
                         batch = prepare_batch(
                             inputs,
@@ -733,8 +775,8 @@ def _prepare_rank_after_tables(
                             completion,
                             frame,
                             sequence,
-                            runtime=None,
-                            coordinator=None,
+                            runtime=collective,
+                            coordinator=coordinator,
                             session=session,
                             name=f"{name}.generation",
                             workspace=arena,
@@ -786,9 +828,9 @@ def _prepare_rank_after_tables(
                     frame,
                     sequence,
                     rows=capacity,
-                    runtime=None,
-                    vocabulary_runtime=None,
-                    coordinator=None,
+                    runtime=collective,
+                    vocabulary_runtime=vocabulary_runtime,
+                    coordinator=coordinator,
                     session=session,
                     name=name,
                     logits_dtype=target_logits_dtype,
@@ -806,8 +848,8 @@ def _prepare_rank_after_tables(
                         completion,
                         frame,
                         sequence,
-                        runtime=None,
-                        coordinator=None,
+                        runtime=collective,
+                        coordinator=coordinator,
                         session=session,
                         name=name,
                         capacity=capacity,
@@ -850,7 +892,7 @@ def _prepare_rank_after_tables(
         if config.compile_decoder and has_shared_expert_schedule_targets(session):
             with phase(progress, "Tune shared-expert overlap"), transient_storage_context(core_storage):
                 tuning["shared_expert_schedules"] = tune_shared_expert_schedules(
-                    session, coordinator=None, cache_root=config.kernel_cache,
+                    session, coordinator=coordinator, cache_root=config.kernel_cache,
                 )
             torch.cuda.empty_cache()
         stream = torch.cuda.Stream(device=device)
@@ -863,8 +905,8 @@ def _prepare_rank_after_tables(
             device=device,
             stream=stream,
             pool=graph_pool,
-            collective=None,
-            coordinator=None,
+            collective=collective,
+            coordinator=coordinator,
             compile_decoder=config.compile_decoder,
             progress=progress,
             cache_root=config.kernel_cache,
@@ -928,9 +970,9 @@ def _prepare_rank_after_tables(
         )
 
     memory = {
-        "rank": 0,
-        "world_size": 1,
-        "device": config.devices[0],
+        "rank": shard.rank,
+        "world_size": shard.world_size,
+        "device": config.devices[shard.rank],
         "weights_bytes": weights.allocated_bytes,
         "expert_scale_compression": config.expert_scale_compression,
         "mapped_host_bytes": 0,
@@ -969,7 +1011,7 @@ def _prepare_rank_after_tables(
         rebuild_weights=declare_weights(
             weights, components=("embedding", "norm", "hc_head", "head", "draft", "vision")
         ),
-        device=config.devices[0],
+        device=config.devices[shard.rank],
         graphs=graphs,
         buffers=buffers,
         signatures=signatures,
@@ -985,7 +1027,7 @@ def _prepare_rank_after_tables(
         export_events=tables.events(),
         grammar_delivery=grammar_delivery,
         embedding_catalog=tables.resident_catalog(),
-        core_data=tables,
+        core_data=tables if shard.rank == 0 else None,
         resources=(
             scoring,
             weights,
@@ -1006,8 +1048,13 @@ def _prepare_rank_after_tables(
             vision_inputs,
             vision_prefill,
             feature_pool,
+            collective,
+            vocabulary_runtime,
+            coordinator,
         ),
-        close_resources=tuple(c for c in (scoring, grammar_delivery, tables) if c is not None),
+        close_resources=tuple(
+            c for c in (scoring, grammar_delivery, tables, vocabulary_runtime, collective) if c is not None
+        ),
     )
 
 

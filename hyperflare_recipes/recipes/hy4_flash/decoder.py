@@ -70,7 +70,8 @@ class Scratch:
             return torch.zeros(shape, dtype=dtype, device=device)
 
         resolved_logits_dtype = cls.logits_dtype if logits_dtype is None else logits_dtype
-        _, local_vocab = shard.padded_partition(VOCABULARY, alignment=64)
+        first, last = shard.padded_partition(VOCABULARY, alignment=64)
+        local_vocab = last - first
         ring_staging = (
             zeros(
                 ring_layers,
@@ -144,6 +145,7 @@ class PreparedLayer:
         session,
         name: str,
         workspace,
+        runtime=None,
         coordinator=None,
         max_cache_pages: int | None = None,
         examples: dict | None = None,
@@ -231,6 +233,8 @@ class PreparedLayer:
                 name=f"{name}.moe",
                 workspace=workspace,
                 num_valid_tokens=metadata.live_counts[:1],
+                runtime=runtime,
+                coordinator=coordinator,
             )
         else:
             self.mlp_output_gain = weights.mlp.post_fc2_norm
@@ -394,6 +398,7 @@ class PreparedDecoder:
                 session=session,
                 name=f"{name}.layer{index}",
                 workspace=workspace,
+                runtime=runtime,
                 coordinator=coordinator,
                 max_cache_pages=max_cache_pages,
                 examples=examples,

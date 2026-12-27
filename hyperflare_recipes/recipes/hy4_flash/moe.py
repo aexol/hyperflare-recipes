@@ -27,6 +27,7 @@ from hyperflare_recipes.components.expert_overlap import (
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection, prepare_projection
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
+from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import declare
@@ -42,6 +43,7 @@ class MoEScratch:
     router: RouterScratch
     latent_in: torch.Tensor
     latent_out: torch.Tensor
+    latent_reduced: torch.Tensor
     routed_out: torch.Tensor
     combined: torch.Tensor
     output: torch.Tensor
@@ -59,6 +61,7 @@ class MoEScratch:
             router=RouterScratch.allocate(tokens, device, experts=experts, top_k=top_k),
             latent_in=zeros(tokens, latent_dim),
             latent_out=zeros(tokens, latent_dim),
+            latent_reduced=zeros(tokens, latent_dim),
             routed_out=zeros(tokens, HIDDEN_SIZE),
             combined=zeros(tokens, HIDDEN_SIZE),
             output=zeros(tokens, HIDDEN_SIZE),
@@ -72,6 +75,7 @@ class MoEScratch:
             router=self.router.rows(tokens),
             latent_in=self.latent_in[:tokens],
             latent_out=self.latent_out[:tokens],
+            latent_reduced=self.latent_reduced[:tokens],
             routed_out=self.routed_out[:tokens],
             combined=self.combined[:tokens],
             output=self.output[:tokens],
@@ -118,7 +122,8 @@ class PreparedLatentMoE:
 
     def __init__(self, weights, source: torch.Tensor, scratch: MoEScratch, *, config, mode: str,
                  session, name: str, workspace, apply_combine_norm: bool = True,
-                 num_valid_tokens: torch.Tensor | None = None):
+                 num_valid_tokens: torch.Tensor | None = None,
+                 runtime=None, coordinator=None):
         text = config.text
         eps = float(text["rms_norm_eps"])
         self.router_proj = UnquantizedProjection(
@@ -153,9 +158,10 @@ class PreparedLatentMoE:
             and isinstance(weights.down_proj, MXFP8LinearWeight)
             and isinstance(weights.shared.gate_up, MXFP8LinearWeight)
         )
-        autotune_overlap = session_autotune_enabled(session)
+        autotune_overlap = session_autotune_enabled(session) and runtime is None
         overlap_eligible = (
             not self._shared_encoded
+            and runtime is None
             and isinstance(workspace, ScratchArena)
             and workspace.overlap
             and (
@@ -265,8 +271,23 @@ class PreparedLatentMoE:
             a4_prefill_terms=a4_terms,
             reserve_sms=0,
         )
+        # Tensor-parallel experts split the 1536-wide intermediate across ranks, so each
+        # rank's latent output is a partial sum that must be reduced before the replicated
+        # up-projection.
+        self.reduction = (
+            PreparedAllReduce(
+                scratch.latent_out,
+                scratch.latent_reduced,
+                runtime=runtime,
+                session=session,
+                coordinator=coordinator,
+                name=f"{name}.experts_reduce",
+            )
+            if runtime is not None
+            else None
+        )
         self.up_proj = prepare_projection(
-            scratch.latent_out,
+            scratch.latent_reduced if self.reduction is not None else scratch.latent_out,
             weights.up_proj,
             scratch.routed_out,
             session=session,
@@ -355,6 +376,8 @@ class PreparedLatentMoE:
         self.router.functional(session=session)
         self.down_proj.functional(session=session)
         self.experts.functional(session=session)
+        if self.reduction is not None:
+            self.reduction.functional(session=session)
         self.up_proj.functional(session=session)
         if self._shared_encoded:
             self.shared_gate_up.functional(session=session)
@@ -395,6 +418,8 @@ class PreparedLatentMoE:
             router_logits=router_logits,
             selected_logits=route.selected_logits,
         )
+        if self.reduction is not None:
+            routed_latent = self.reduction(routed_latent)
         routed = self.up_proj(routed_latent)
         shared = (
             self.shared(x)
@@ -459,6 +484,8 @@ class PreparedLatentMoE:
             router_logits=router_logits,
             selected_logits=route.selected_logits,
         )
+        if self.reduction is not None:
+            routed_latent = self.reduction(routed_latent)
         routed = self.up_proj(routed_latent)
         if not self._shared_encoded:
             shared = (

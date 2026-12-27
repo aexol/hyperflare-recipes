@@ -159,7 +159,8 @@ class DFlyScratch:
     ) -> DFlyScratch:
         tokens = batch * query_width
         head_rows = batch * num_steps if (logit_correction_rank is not None and num_steps is not None) else batch
-        _, local_vocab = shard.padded_partition(VOCABULARY, alignment=64)
+        first, last = shard.padded_partition(VOCABULARY, alignment=64)
+        local_vocab = last - first
 
         def zeros(*shape, dtype=torch.bfloat16):
             return torch.zeros(shape, dtype=dtype, device=device)

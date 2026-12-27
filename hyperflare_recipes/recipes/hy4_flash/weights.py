@@ -271,8 +271,8 @@ class Hy4WeightLoader(DirectWeightLoader):
         online_mxfp8: bool = False,
         online_mxfp8_scope: str = "all",
     ):
-        if shard.world_size != 1:
-            raise ValueError("Hy4-flash recipe requires TP=1")
+        if shard.world_size not in (1, 2):
+            raise ValueError("Hy4-flash recipe supports TP=1 or TP=2")
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("Hy4-flash expert scale compression must be None or 'csf'")
         if swa_kv_quantization not in (None, "mxfp8"):
@@ -495,12 +495,29 @@ class Hy4WeightLoader(DirectWeightLoader):
         if self._expert_scale_scratch is None:
             # Shared expansion buffers for serialized 512 x 1536 x 1536 NVFP4 CSF layers,
             # routed into retained storage so strict CoreStorage.transient() never pins ephemeral pools.
+            local = self._local_expert_intermediate()
             with retained_storage_context():
                 self._expert_scale_scratch = (
-                    torch.empty((512, 2 * 1536, 1536 // 16), dtype=torch.float8_e4m3fn, device=self.device),
-                    torch.empty((512, 1536, 1536 // 16), dtype=torch.float8_e4m3fn, device=self.device),
+                    torch.empty(
+                        (512, (2 * local + 127) // 128 * 128, 1536 // 16),
+                        dtype=torch.float8_e4m3fn,
+                        device=self.device,
+                    ),
+                    torch.empty(
+                        (512, 1536, (local // 16 + 3) // 4 * 4),
+                        dtype=torch.float8_e4m3fn,
+                        device=self.device,
+                    ),
                 )
         return self._expert_scale_scratch
+
+    def _local_expert_intermediate(self) -> int:
+        """Width of this rank's slice of the routed-expert intermediate dimension."""
+        inter_dim = int(self.config.text["moe_intermediate_size"])
+        if self.shard.world_size == 1:
+            return inter_dim
+        first, last = self.shard.partition(inter_dim, alignment=16)
+        return last - first
 
     def _load_split_lc_gate_up(self, gate_prefix: str, up_prefix: str, *, allow: bool, bf12: bool = False):
         """Split DFly2.1 logit-correction gate/up weights into hidden and prev-embed halves.
@@ -715,6 +732,9 @@ class Hy4WeightLoader(DirectWeightLoader):
         load_kwargs = dict(
             hidden_size=lat_dim,
             intermediate_size=inter_dim,
+            intermediate_range=(
+                self.shard.partition(inter_dim, alignment=16) if self.shard.world_size > 1 else None
+            ),
             format="nvfp4",
             activation_mode="a16",
             a4_prefill=True if self._a4_prefill_enabled() else False,

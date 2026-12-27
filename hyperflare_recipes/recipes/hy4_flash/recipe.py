@@ -452,11 +452,11 @@ def prepare(
     core_storage=None,
     ranks=None,
 ):
-    """Prepare the Hy4-flash TP=1 graph catalog on local GPU 0."""
+    """Prepare the Hy4-flash TP=1 or TP=2 graph catalog on local GPUs 0 through N-1."""
     from .bootstrap import PreparationConfig, chat_template_asset, prepare_rank
 
-    if plan.world_size != 1 or ranks is not None:
-        raise ValueError("Hy4-flash recipe requires TP=1 on a single host")
+    if plan.world_size not in (1, 2) or ranks is not None:
+        raise ValueError("Hy4-flash recipe requires TP=1 or TP=2 on a single host")
 
     config = PreparationConfig(
         **common_preparation_kwargs(
@@ -465,10 +465,22 @@ def prepare(
             kernel_cache=kernel_cache,
             retain_graphs=retain_graphs,
         ),
-        devices=(0,),
+        devices=tuple(range(plan.world_size)),
         minimum_pages=plan.minimum_pages,
     )
     config = replace(config, chat_template=chat_template_asset(Path(snapshot).resolve()))
+    if plan.world_size > 1:
+        from ignition.preparation.rank_group import prepare_group
+
+        return prepare_group(
+            snapshot,
+            config,
+            prepare_rank,
+            progress=progress,
+            core_storage=core_storage,
+            ranks=ranks,
+            checkpoint=plan.checkpoint,
+        )
     return prepare_rank(snapshot, config, rank=0, group=None, progress=progress, core_storage=core_storage)
 
 
@@ -525,11 +537,27 @@ RECIPE = Recipe(
                 vision_bytes=_VISION_BYTES,
                 vision_slot_bytes=_VISION_SLOT_BYTES,
             ),
+            # TP=2 splits the routed experts' 1536-wide intermediate across ranks; the
+            # MLA latent KV cache and continuation state are replicated per rank.
+            2: RankCosts(
+                _DFLY_STATE_ROW_BYTES,
+                _PAGE_BYTES,
+                _GRAPH_BYTES,
+                vision_bytes=_VISION_BYTES,
+                vision_slot_bytes=_VISION_SLOT_BYTES,
+            ),
         }
     ),
     plain_ranks=MappingProxyType(
         {
             1: RankCosts(
+                _PLAIN_STATE_ROW_BYTES,
+                _PAGE_BYTES,
+                _GRAPH_BYTES,
+                vision_bytes=_VISION_BYTES,
+                vision_slot_bytes=_VISION_SLOT_BYTES,
+            ),
+            2: RankCosts(
                 _PLAIN_STATE_ROW_BYTES,
                 _PAGE_BYTES,
                 _GRAPH_BYTES,
