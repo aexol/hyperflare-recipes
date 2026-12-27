@@ -5,8 +5,8 @@ export DEBIAN_FRONTEND=noninteractive
 
 # The cold-start readiness probe needs a listener on port 8000 while the export runs;
 # without it the platform destroys the instance at its ready timeout. The probe
-# POSTs /v1/chat/completions (and sometimes GETs /v1/models) and accepts only a
-# 200, so every request answers with one.
+# POSTs /v1/chat/completions (and sometimes GETs /v1/models), requires a 200 and
+# a `choices` array in the body, so every request answers with both.
 # The CUDA base image has no python3, so install it before starting the listener.
 if ! command -v python3 >/dev/null 2>&1; then
   apt-get update -qq
@@ -19,7 +19,13 @@ import http.server
 
 class Ready(http.server.BaseHTTPRequestHandler):
     def _ok(self):
-        body = b'{"object":"chat.completion","data":[]}'
+        body = (
+            b'{"id":"probe","object":"chat.completion","created":0,'
+            b'"model":"hy4-1-flash-tp2-flare",'
+            b'"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},'
+            b'"finish_reason":"stop"}],'
+            b'"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        )
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
