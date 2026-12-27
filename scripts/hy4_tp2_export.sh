@@ -5,7 +5,8 @@ export DEBIAN_FRONTEND=noninteractive
 
 # The cold-start readiness probe needs a listener on port 8000 while the export runs;
 # without it the platform destroys the instance at its ready timeout. The probe
-# fetches /v1/models and accepts only a 200, so every GET answers with one.
+# POSTs /v1/chat/completions (and sometimes GETs /v1/models) and accepts only a
+# 200, so every request answers with one.
 # The CUDA base image has no python3, so install it before starting the listener.
 if ! command -v python3 >/dev/null 2>&1; then
   apt-get update -qq
@@ -17,13 +18,17 @@ import http.server
 
 
 class Ready(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        body = b'{"object":"list","data":[]}'
+    def _ok(self):
+        body = b'{"object":"chat.completion","data":[]}'
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    do_GET = _ok
+    do_POST = _ok
+    do_HEAD = _ok
 
     def log_message(self, *args):
         pass
