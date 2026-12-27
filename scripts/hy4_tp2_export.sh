@@ -27,8 +27,10 @@ patch -p1 -d "$SITE" < scripts/b12x-bounce-pread.patch
 echo "== patch b12x varlen attention (symbolic plan handles) =="
 patch -p1 -d "$SITE" < scripts/b12x-varlen-symbolic-handle.patch
 echo "== patch heliopause export I/O (io_uring is refused in the container) =="
-HELIOPAUSE=$(ls -d "$HOME"/.cache/uv/git-v2/checkouts/*/*/heliopause | head -1)
-patch -p1 -d "$HELIOPAUSE" < scripts/heliopause-io-uring-fallback.patch
+ENGINE=$(ls -d "$HOME"/.cache/uv/git-v2/checkouts/*/*/heliopause | head -1)
+ENGINE=$(dirname "$ENGINE")
+patch -p1 -N -d "$ENGINE" < scripts/heliopause-io-uring-fallback.patch || true
+HELIOPAUSE="$ENGINE/heliopause"
 (cd "$HELIOPAUSE" && cargo build --release --features "server extension-module")
 cp "$HELIOPAUSE/target/release/libflare_heliopause.so" \
   "$SITE/flare_heliopause/flare_heliopause.cpython-312-x86_64-linux-gnu.so"
