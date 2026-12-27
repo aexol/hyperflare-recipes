@@ -6,6 +6,11 @@ export DEBIAN_FRONTEND=noninteractive
 # The cold-start readiness probe needs a listener on port 8000 while the export runs;
 # without it the platform destroys the instance at its ready timeout. The probe
 # fetches /v1/models and accepts only a 200, so every GET answers with one.
+# The CUDA base image has no python3, so install it before starting the listener.
+if ! command -v python3 >/dev/null 2>&1; then
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends python3 >/dev/null
+fi
 mkdir -p /tmp/probe /workspace
 cat > /tmp/probe/ready.py <<'PY'
 import http.server
