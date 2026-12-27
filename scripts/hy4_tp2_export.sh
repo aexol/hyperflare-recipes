@@ -15,6 +15,8 @@ uv sync --extra test 2>&1 | tail -3
 echo "== patch b12x loader (io_uring is refused in the container) =="
 SITE=$(.venv/bin/python -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
 patch -p1 -d "$SITE" < scripts/b12x-bounce-pread.patch
+echo "== patch b12x varlen attention (symbolic plan handles) =="
+patch -p1 -d "$SITE" < scripts/b12x-varlen-symbolic-handle.patch
 echo "== signing identity =="
 mkdir -p "$HOME/.config/flare/signing/aexol"
 base64 -d /workspace/pub.b64 > "$HOME/.config/flare/signing/aexol/publisher.json"
@@ -24,7 +26,7 @@ cat > "$HOME/.config/flare/config.toml" <<TOML
 [publishing]
 signing_key = "$HOME/.config/flare/signing/aexol/signing-key.pem"
 namespace = "aexol"
-official_source = "aexol/Hy4.1-flash-NVFP4-FLARE-TP2"
+official_source = "https://huggingface.co/aexol/Hy4.1-flash-NVFP4-FLARE-TP2"
 TOML
 export HF_HOME=/workspace/hf
 echo "== export =="
