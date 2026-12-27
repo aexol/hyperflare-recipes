@@ -420,7 +420,7 @@ def prepare_rank(
         if preloaded_engram is not None and preloaded_engram[2] is not None:
             preloaded_engram[2].close()
         raise
-    coordinator = collective = vocabulary_runtime = None
+    coordinator = collective = vocabulary_runtime = draft_vocabulary_runtime = None
     if world_size > 1:
         from ignition.preparation.collectives import CollectivePreparation
         from hyperflare_recipes.components.collectives import (
@@ -445,8 +445,23 @@ def prepare_rank(
             if (isinstance(weights.head, torch.Tensor) or is_bf12_csr_weight(weights.head))
             else VOCABULARY
         )
+        draft_head = None if weights.draft is None else (
+            weights.head if weights.draft.draft_head is None else weights.draft.draft_head
+        )
+        draft_logits_columns = (
+            VOCABULARY * 2
+            if (isinstance(draft_head, torch.Tensor) or is_bf12_csr_weight(draft_head))
+            else VOCABULARY
+        )
         vocabulary_runtime = create_all_gather_runtime(
             group, device, max_rows=config.decode_tokens, columns=logits_columns, ipc=ipc
+        )
+        draft_vocabulary_runtime = (
+            None
+            if draft_logits_columns == logits_columns
+            else create_all_gather_runtime(
+                group, device, max_rows=config.decode_tokens, columns=draft_logits_columns, ipc=ipc
+            )
         )
     try:
         return _prepare_rank_after_tables(
@@ -462,6 +477,7 @@ def prepare_rank(
             coordinator=coordinator,
             collective=collective,
             vocabulary_runtime=vocabulary_runtime,
+            draft_vocabulary_runtime=draft_vocabulary_runtime,
             weights=weights,
             tables=tables,
             sequence=sequence,
@@ -489,6 +505,7 @@ def _prepare_rank_after_tables(
     coordinator,
     collective,
     vocabulary_runtime,
+    draft_vocabulary_runtime,
     weights: ModelWeights,
     tables: Tables,
     sequence: torch.Tensor,
@@ -686,6 +703,7 @@ def _prepare_rank_after_tables(
                 examples=examples,
                 runtime=collective,
                 vocabulary_runtime=vocabulary_runtime,
+                draft_vocabulary_runtime=draft_vocabulary_runtime,
                 coordinator=coordinator,
                 page_tokens=PAGE_TOKENS,
                 max_cache_pages=max_cache_pages,
@@ -1058,10 +1076,15 @@ def _prepare_rank_after_tables(
             feature_pool,
             collective,
             vocabulary_runtime,
+            draft_vocabulary_runtime,
             coordinator,
         ),
         close_resources=tuple(
-            c for c in (scoring, grammar_delivery, tables, vocabulary_runtime, collective) if c is not None
+            c
+            for c in (
+                scoring, grammar_delivery, tables, vocabulary_runtime, draft_vocabulary_runtime, collective
+            )
+            if c is not None
         ),
     )
 

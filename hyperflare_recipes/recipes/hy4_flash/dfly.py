@@ -1047,7 +1047,7 @@ class PreparedDFlySpeculativeRound:
                 session=o.session,
                 name=f"{name}.dfly",
                 workspace=o.workspace,
-                vocabulary_runtime=o.vocabulary_runtime,
+                vocabulary_runtime=getattr(o, "draft_vocabulary_runtime", None) or o.vocabulary_runtime,
                 coordinator=o.coordinator,
                 max_cache_pages=o.max_cache_pages,
             )
