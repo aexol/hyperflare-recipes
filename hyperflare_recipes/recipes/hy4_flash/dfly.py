@@ -1119,6 +1119,18 @@ class PreparedDFlySpeculativeRound:
         )
         verify.prepare()
 
+        from hyperflare_recipes.components.parallel_draft import prepare_sampling_broadcasts
+
+        prepare_sampling_broadcasts(
+            proposals,
+            verify,
+            collectives=dict(runtime=o.runtime, vocabulary_runtime=o.vocabulary_runtime,
+                             coordinator=o.coordinator),
+            session=o.session,
+            name=self.name,
+            result_runtime=getattr(o, "result_runtime", None),
+        )
+
         commit = PreparedSpeculativeCommit(
             o.requests,
             verify.output,
